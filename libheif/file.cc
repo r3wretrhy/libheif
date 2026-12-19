@@ -721,12 +721,17 @@ Result<std::vector<uint8_t>> HeifFile::read_item_data_with_limit(heif_item_id ID
   for (const auto& item : m_iloc_box->get_items()) {
     if (item.item_ID == ID) {
       uint64_t declared_size = 0;
-      for (const auto& extent : item.extents) {
-        if (extent.length > static_cast<uint64_t>(max_output_size) - declared_size) {
+      for (size_t extent_idx = 0; extent_idx < item.extents.size(); extent_idx++) {
+        auto extentLengthResult = m_iloc_box->get_extent_length(item, extent_idx, m_input_stream, m_idat_box);
+        if (!extentLengthResult) {
+          return extentLengthResult.error();
+        }
+        const uint64_t extent_length = *extentLengthResult;
+        if (extent_length > static_cast<uint64_t>(max_output_size) - declared_size) {
           return Error(heif_error_Memory_allocation_error, heif_suberror_Security_limit_exceeded,
                        "Item data exceeds the requested maximum output size");
         }
-        declared_size += extent.length;
+        declared_size += extent_length;
       }
       break;
     }

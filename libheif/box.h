@@ -568,6 +568,13 @@ public:
     uint64_t offset = 0;
     uint64_t length = 0;
 
+    // ISO/IEC 14496-12 8.11.3: a stored extent_length of 0, and a missing
+    // length field when length_size is 0, means the extent runs to the end of
+    // the file (construction_method 0) or of the 'idat' payload
+    // (construction_method 1). Writer-created extents leave this false: an
+    // empty appended extent really is empty.
+    bool length_is_implied = false;
+
     std::vector<uint8_t> data; // only used when writing data
   };
 
@@ -596,6 +603,13 @@ public:
                   std::vector<uint8_t>* dest,
                   uint64_t offset, uint64_t size,
                   const heif_security_limits* limits) const;
+
+  // Byte length of one extent. A stored length of 0 is resolved to the end of
+  // the file or of the 'idat' payload (ISO/IEC 14496-12 8.11.3).
+  Result<uint64_t> get_extent_length(const Item& item,
+                                     size_t extent_idx,
+                                     const std::shared_ptr<StreamReader>& istr,
+                                     const std::shared_ptr<class Box_idat>& idat) const;
 
   void set_min_version(uint8_t min_version) { m_user_defined_min_version = min_version; }
 
@@ -1174,6 +1188,15 @@ public:
                   uint64_t start, uint64_t length,
                   std::vector<uint8_t>& out_data,
                   const heif_security_limits* limits) const;
+
+  // Size of the item data stored in this box (box size minus the header).
+  uint64_t get_payload_size() const
+  {
+    if (get_box_size() < get_header_size()) {
+      return 0;
+    }
+    return get_box_size() - get_header_size();
+  }
 
   int append_data(const std::vector<uint8_t>& data)
   {

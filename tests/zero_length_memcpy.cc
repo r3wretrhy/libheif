@@ -26,8 +26,8 @@
 */
 
 // A box with an empty payload is read into an empty std::vector, whose data() pointer is
-// NULL. The same happens for an item whose iloc extent has length zero. Passing that NULL
-// pointer to memcpy() is undefined behaviour (until C2y, WG14 N3322) and is reported by
+// NULL. The same happens for an item whose iloc extent resolves to zero bytes. Passing that
+// NULL pointer to memcpy() is undefined behaviour (until C2y, WG14 N3322) and is reported by
 // UBSan's nonnull-attribute check. These tests only detect a regression when they are run
 // in a build with -fsanitize=undefined; in a plain build they merely exercise the paths.
 
@@ -42,7 +42,9 @@
 namespace {
 
 // ftyp + meta, where meta holds an unknown box with an empty payload (parsed as Box_other)
-// and one item whose single iloc extent has length zero.
+// and one item whose single iloc extent has length zero. A stored length of 0 means the
+// extent runs to EOF (ISO/IEC 14496-12 8.11.3), so the offset is set to the file size and
+// the implied length stays zero.
 std::vector<uint8_t> build_heif_with_empty_box_and_empty_item()
 {
   std::vector<uint8_t> ftyp_payload;
@@ -83,8 +85,9 @@ std::vector<uint8_t> build_heif_with_empty_box_and_empty_item()
   put_u16_be(iloc_payload, 1); // item_ID
   put_u16_be(iloc_payload, 0); // data_reference_index
   put_u16_be(iloc_payload, 1); // extent_count
-  put_u32_be(iloc_payload, 0); // extent_offset
-  put_u32_be(iloc_payload, 0); // extent_length
+  const size_t extent_offset_in_payload = iloc_payload.size();
+  put_u32_be(iloc_payload, 0); // extent_offset, patched to EOF below
+  put_u32_be(iloc_payload, 0); // extent_length (0 => through EOF)
   auto iloc = make_box("iloc", iloc_payload, /*full=*/true);
 
   // Unknown box type with a header only. Box_other::parse() reads its zero-length payload.
@@ -100,6 +103,14 @@ std::vector<uint8_t> build_heif_with_empty_box_and_empty_item()
   std::vector<uint8_t> file;
   append(file, ftyp);
   append(file, meta);
+
+  // meta and iloc are full boxes, so each header is 12 bytes.
+  const size_t extent_offset_pos = ftyp.size() + 12 + hdlr.size() + iinf.size() + 12 + extent_offset_in_payload;
+  const uint32_t eof = static_cast<uint32_t>(file.size());
+  file[extent_offset_pos + 0] = static_cast<uint8_t>(eof >> 24);
+  file[extent_offset_pos + 1] = static_cast<uint8_t>(eof >> 16);
+  file[extent_offset_pos + 2] = static_cast<uint8_t>(eof >> 8);
+  file[extent_offset_pos + 3] = static_cast<uint8_t>(eof);
   return file;
 }
 
