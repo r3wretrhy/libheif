@@ -174,14 +174,44 @@ bool fill_av1C_configuration_from_stream(Box_av1C::configuration* out_config, co
 // must carry valid sizes. `sample_offset` skips any prepended av1C configOBUs.
 Error normalize_av1_sample_data(std::vector<uint8_t>& data, size_t sample_offset);
 
+struct Av1SequenceHeaderInfo
+{
+  bool valid = false;
+  bool has_frame_header_context = false;
+  bool reduced_still_picture_header = false;
+  bool equal_picture_interval = false;
+  bool decoder_model_info_present = false;
+  int buffer_removal_time_length_minus_1 = 0;
+  int frame_presentation_time_length_minus_1 = 0;
+  int operating_points_cnt_minus_1 = 0;
+  uint16_t operating_point_idc[32] = {};
+  bool decoder_model_present_for_this_op[32] = {};
+  int frame_width_bits_minus_1 = 0;
+  int frame_height_bits_minus_1 = 0;
+  uint32_t max_frame_width = 0;
+  uint32_t max_frame_height = 0;
+  bool frame_id_numbers_present_flag = false;
+  int delta_frame_id_length_minus_2 = 0;
+  int additional_frame_id_length_minus_1 = 0;
+  bool enable_order_hint = false;
+  int order_hint_bits = 0;
+  int seq_force_screen_content_tools = 2;
+  int seq_force_integer_mv = 2;
+  bool enable_superres = false;
+};
+
 // Scan an explicitly-sized AV1 OBU stream for every OBU_SEQUENCE_HEADER and
-// return the largest coded frame size (in luma samples) declared by any of them.
-// The bool result is false when a complete scan found no sequence header, in
-// which case the size outputs are left untouched. Malformed input that prevents
-// a complete scan is returned as an error so that a partial result cannot be
-// used as a security bound.
+// frame header (OBU_FRAME_HEADER, OBU_FRAME, OBU_REDUNDANT_FRAME_HEADER) and
+// return the largest coded or render frame size (in luma samples) declared by
+// any of them. The bool result is false when a complete scan found no sequence
+// header, in which case the size outputs are left untouched. Malformed input
+// that prevents a complete scan is returned as an error so that a partial
+// result cannot be used as a security bound.
+// If inout_seq_header is non-null, it carries the active sequence header
+// across separate scans (such as av1C configOBUs followed by sample data).
 Result<bool> find_max_av1_frame_size_in_stream(const uint8_t* data, size_t dataSize,
                                                uint32_t* out_max_width, uint32_t* out_max_height,
-                                               uint32_t* out_frame_count = nullptr);
+                                               uint32_t* out_frame_count = nullptr,
+                                               Av1SequenceHeaderInfo* inout_seq_header = nullptr);
 
 #endif

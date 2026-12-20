@@ -72,6 +72,7 @@ Result<std::optional<ImageSize>> Decoder_AVIF::get_max_coded_image_size(const st
   bool found = false;
   uint32_t max_width = 0;
   uint32_t max_height = 0;
+  Av1SequenceHeaderInfo active_seq_header;
 
   auto scan_region = [&](size_t offset, size_t size) -> Error {
     if (size == 0) {
@@ -81,7 +82,7 @@ Result<std::optional<ImageSize>> Decoder_AVIF::get_max_coded_image_size(const st
     uint32_t width = 0;
     uint32_t height = 0;
     auto result = find_max_av1_frame_size_in_stream(compressed_data.data() + offset, size,
-                                                    &width, &height);
+                                                    &width, &height, nullptr, &active_seq_header);
     if (!result) {
       return result.error();
     }

@@ -375,3 +375,147 @@ TEST_CASE("AV1 OBU extending past the input is rejected")
   REQUIRE(result.is_error());
   CHECK(result.error().message.find("exceeds the remaining data") != std::string::npos);
 }
+
+
+static void append_full_sequence_header(std::vector<uint8_t>& data,
+                                        uint32_t width, uint32_t height,
+                                        bool enable_superres = false)
+{
+  BitWriter writer;
+  writer.write_bits(0, 3); // seq_profile
+  writer.write_bits(0, 1); // still_picture
+  writer.write_bits(0, 1); // reduced_still_picture_header
+  writer.write_bits(0, 1); // timing_info_present_flag
+  writer.write_bits(0, 1); // initial_display_delay_present_flag
+  writer.write_bits(0, 5); // operating_points_cnt_minus_1
+  writer.write_bits(0, 12); // operating_point_idc[0]
+  writer.write_bits(0, 5); // seq_level_idx[0]
+  writer.write_bits(15, 4); // frame_width_bits_minus_1
+  writer.write_bits(15, 4); // frame_height_bits_minus_1
+  writer.write_bits(width - 1, 16);
+  writer.write_bits(height - 1, 16);
+  writer.write_bits(0, 1); // frame_id_numbers_present_flag
+  writer.write_bits(0, 3); // use_128x128_superblock, filter_intra, intra_edge_filter
+  writer.write_bits(0, 4); // interintra, masked, warped, dual_filter
+  writer.write_bits(0, 1); // enable_order_hint
+  writer.write_bits(1, 1); // seq_choose_screen_content_tools
+  writer.write_bits(1, 1); // seq_choose_integer_mv
+  writer.write_bits(enable_superres ? 1 : 0, 1); // enable_superres
+  writer.write_bits(0, 2); // enable_cdef, enable_restoration
+  writer.write_bits(1, 1); // trailing bit
+
+  std::vector<uint8_t> payload = writer.get_data();
+  REQUIRE(payload.size() < 128);
+  data.push_back(0x0a); // OBU_SEQUENCE_HEADER, has_size = 1
+  data.push_back(static_cast<uint8_t>(payload.size()));
+  data.insert(data.end(), payload.begin(), payload.end());
+}
+
+
+static void append_keyframe_header_obu(std::vector<uint8_t>& data,
+                                       uint8_t obu_header_byte,
+                                       bool frame_size_override,
+                                       uint32_t frame_width, uint32_t frame_height,
+                                       bool enable_superres = false,
+                                       bool use_superres = false,
+                                       bool render_different = false,
+                                       uint32_t render_width = 0, uint32_t render_height = 0)
+{
+  BitWriter writer;
+  writer.write_bits(0, 1); // show_existing_frame
+  writer.write_bits(0, 2); // frame_type = KEY_FRAME
+  writer.write_bits(1, 1); // show_frame (implies error_resilient_mode = 1, refresh_frame_flags = 0xff)
+  writer.write_bits(0, 1); // disable_cdf_update
+  writer.write_bits(0, 1); // allow_screen_content_tools
+  writer.write_bits(frame_size_override ? 1 : 0, 1); // frame_size_override_flag
+  if (frame_size_override) {
+    writer.write_bits(frame_width - 1, 16);
+    writer.write_bits(frame_height - 1, 16);
+  }
+  if (enable_superres) {
+    writer.write_bits(use_superres ? 1 : 0, 1);
+    if (use_superres) {
+      writer.write_bits(0, 3); // coded_denom = 0 -> SuperresDenom = 9
+    }
+  }
+  writer.write_bits(render_different ? 1 : 0, 1); // render_and_frame_size_different
+  if (render_different) {
+    writer.write_bits(render_width - 1, 16);
+    writer.write_bits(render_height - 1, 16);
+  }
+  writer.write_bits(1, 1); // trailing bit
+
+  std::vector<uint8_t> payload = writer.get_data();
+  REQUIRE(payload.size() < 128);
+  data.push_back(obu_header_byte);
+  data.push_back(static_cast<uint8_t>(payload.size()));
+  data.insert(data.end(), payload.begin(), payload.end());
+}
+
+
+TEST_CASE("AV1 frame_size_override larger than sequence header is reported")
+{
+  std::vector<uint8_t> data;
+  append_full_sequence_header(data, 64, 64);
+  append_keyframe_header_obu(data, 0x32, true, 16384, 16384); // OBU_FRAME
+
+  uint32_t width = 0, height = 0, count = 0;
+  auto result = find_max_av1_frame_size_in_stream(data.data(), data.size(), &width, &height, &count);
+  REQUIRE(result);
+  REQUIRE(*result);
+  CHECK(width == 16384);
+  CHECK(height == 16384);
+  CHECK(count == 1);
+}
+
+
+TEST_CASE("AV1 frame_size_override with superres and render size is reported")
+{
+  std::vector<uint8_t> data;
+  append_full_sequence_header(data, 64, 64, true);
+  append_keyframe_header_obu(data, 0x1a, true, 16384, 8192, true, true, true, 20000, 10000); // OBU_FRAME_HEADER
+
+  uint32_t width = 0, height = 0;
+  auto result = find_max_av1_frame_size_in_stream(data.data(), data.size(), &width, &height);
+  REQUIRE(result);
+  REQUIRE(*result);
+  CHECK(width == 20000);
+  CHECK(height == 10000);
+}
+
+
+TEST_CASE("AV1 sequence header carries across config and sample regions for frame size override")
+{
+  std::vector<uint8_t> config;
+  std::vector<uint8_t> sample;
+  append_full_sequence_header(config, 64, 64);
+  append_keyframe_header_obu(sample, 0x32, true, 4096, 2048);
+
+  Av1SequenceHeaderInfo seq_info;
+  uint32_t width = 0, height = 0;
+  auto r1 = find_max_av1_frame_size_in_stream(config.data(), config.size(), &width, &height, nullptr, &seq_info);
+  REQUIRE(r1);
+  REQUIRE(*r1);
+  CHECK(width == 64);
+  CHECK(height == 64);
+
+  auto r2 = find_max_av1_frame_size_in_stream(sample.data(), sample.size(), &width, &height, nullptr, &seq_info);
+  REQUIRE(r2);
+  REQUIRE(*r2);
+  CHECK(width == 4096);
+  CHECK(height == 2048);
+}
+
+
+TEST_CASE("truncated AV1 frame header after sequence header is rejected")
+{
+  std::vector<uint8_t> data;
+  append_full_sequence_header(data, 64, 64);
+  data.push_back(0x32); // OBU_FRAME, has_size = 1
+  data.push_back(0x01); // 1 byte payload (truncated)
+  data.push_back(0x00);
+
+  uint32_t width = 0, height = 0;
+  auto result = find_max_av1_frame_size_in_stream(data.data(), data.size(), &width, &height);
+  REQUIRE_FALSE(result);
+}

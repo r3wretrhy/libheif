@@ -331,6 +331,8 @@ struct obu_header_info
   bool has_size = false;
   bool valid = false;
   uint64_t size = 0;
+  int temporal_id = 0;
+  int spatial_id = 0;
 };
 
 static obu_header_info read_obu_header_type(BitReader& reader)
@@ -351,7 +353,9 @@ static obu_header_info read_obu_header_type(BitReader& reader)
     if (reader.get_bits_remaining() < 8) {
       return info;
     }
-    reader.skip_bits(8);
+    info.temporal_id = reader.get_bits(3);
+    info.spatial_id = reader.get_bits(2);
+    reader.skip_bits(3);
   }
 
   if (info.has_size) {
@@ -618,63 +622,55 @@ bool fill_av1C_configuration_from_stream(Box_av1C::configuration* out_config, co
 }
 
 
-// Parse a single OBU_SEQUENCE_HEADER payload far enough to recover the coded
-// frame size (max_frame_width_minus_1 / max_frame_height_minus_1). The reader
-// must be positioned at the first bit of the sequence_header_obu() payload.
-//
-// Returns false when the header could not be parsed within the available data
-// (i.e. the reader ran past its end), in which case the recovered size is
-// unreliable and must be ignored. This mirrors the bit layout in
-// fill_av1C_configuration_from_stream() up to the frame size fields; it is kept
-// separate so the security scan cannot be perturbed by the colour-config parsing.
-static bool parse_av1_seq_header_max_frame_size(BitReader& reader,
-                                                uint32_t* out_max_width,
-                                                uint32_t* out_max_height)
+// Parse a single OBU_SEQUENCE_HEADER payload to recover the coded frame size
+// and the fields needed to parse subsequent frame headers.
+static bool parse_av1_seq_header_info(BitReader& reader, Av1SequenceHeaderInfo* out_info)
 {
-  uint32_t dummy; // throw away value
-
-  bool decoder_model_info_present = false;
+  Av1SequenceHeaderInfo info;
+  uint32_t dummy = 0;
   int buffer_delay_length_minus1 = 0;
 
-  reader.get_bits(3); // seq_profile
-  reader.get_bits(1); // still_picture
+  reader.skip_bits(3); // seq_profile
+  reader.skip_bits(1); // still_picture
 
-  bool reduced_still_picture = reader.get_bits(1);
-  if (reduced_still_picture) {
-    reader.get_bits(5); // seq_level_idx[0]
+  info.reduced_still_picture_header = reader.get_bits(1) != 0;
+  if (info.reduced_still_picture_header) {
+    reader.skip_bits(5); // seq_level_idx[0]
   }
   else {
-    bool timing_info_present_flag = reader.get_bits(1);
+    bool timing_info_present_flag = reader.get_bits(1) != 0;
     if (timing_info_present_flag) {
       // --- skip timing info
       reader.skip_bytes(2 * 4);
-      bool equal_picture_interval = reader.get_bits(1);
-      if (equal_picture_interval) {
+      info.equal_picture_interval = reader.get_bits(1) != 0;
+      if (info.equal_picture_interval) {
         if (!av1_uvlc(reader, &dummy)) {
           return false;
         }
       }
 
-      // --- skip decoder_model_info
-      decoder_model_info_present = reader.get_bits(1);
-      if (decoder_model_info_present) {
+      // --- decoder_model_info
+      info.decoder_model_info_present = reader.get_bits(1) != 0;
+      if (info.decoder_model_info_present) {
         buffer_delay_length_minus1 = reader.get_bits(5);
-        reader.skip_bits(32);
-        reader.skip_bits(10);
+        reader.skip_bits(32); // num_units_in_decoding_tick
+        info.buffer_removal_time_length_minus_1 = reader.get_bits(5);
+        info.frame_presentation_time_length_minus_1 = reader.get_bits(5);
       }
     }
 
-    bool initial_display_delay_present_flag = reader.get_bits(1);
-    int operating_points_cnt_minus1 = reader.get_bits(5);
-    for (int i = 0; i <= operating_points_cnt_minus1; i++) {
-      reader.skip_bits(12); // operating_point_idc
+    bool initial_display_delay_present_flag = reader.get_bits(1) != 0;
+    info.operating_points_cnt_minus_1 = reader.get_bits(5);
+    for (int i = 0; i <= info.operating_points_cnt_minus_1; i++) {
+      info.operating_point_idc[i] = static_cast<uint16_t>(reader.get_bits(12));
       auto level = (int) reader.get_bits(5);
       if (level > 7) {
         reader.skip_bits(1); // tier
       }
 
-      if (decoder_model_info_present) {
-        bool decoder_model_present_for_this = reader.get_bits(1);
+      if (info.decoder_model_info_present) {
+        bool decoder_model_present_for_this = reader.get_bits(1) != 0;
+        info.decoder_model_present_for_this_op[i] = decoder_model_present_for_this;
         if (decoder_model_present_for_this) {
           int n = buffer_delay_length_minus1 + 1;
           reader.skip_bits(n);
@@ -684,18 +680,18 @@ static bool parse_av1_seq_header_max_frame_size(BitReader& reader,
       }
 
       if (initial_display_delay_present_flag) {
-        bool initial_display_delay_present_for_this = reader.get_bits(1);
+        bool initial_display_delay_present_for_this = reader.get_bits(1) != 0;
         if (initial_display_delay_present_for_this) {
-          reader.get_bits(4);
+          reader.skip_bits(4);
         }
       }
     }
   }
 
-  int frame_width_bits_minus1 = reader.get_bits(4);
-  int frame_height_bits_minus1 = reader.get_bits(4);
-  uint32_t max_frame_width_minus1 = reader.get_bits(frame_width_bits_minus1 + 1);
-  uint32_t max_frame_height_minus1 = reader.get_bits(frame_height_bits_minus1 + 1);
+  info.frame_width_bits_minus_1 = reader.get_bits(4);
+  info.frame_height_bits_minus_1 = reader.get_bits(4);
+  uint32_t max_frame_width_minus1 = reader.get_bits(info.frame_width_bits_minus_1 + 1);
+  uint32_t max_frame_height_minus1 = reader.get_bits(info.frame_height_bits_minus_1 + 1);
 
   // If parsing consumed more bits than the buffer held, get_bits() returned
   // zero-padded values and the size is not trustworthy. Reject it so we neither
@@ -704,9 +700,244 @@ static bool parse_av1_seq_header_max_frame_size(BitReader& reader,
     return false;
   }
 
-  *out_max_width = max_frame_width_minus1 + 1;
-  *out_max_height = max_frame_height_minus1 + 1;
+  info.max_frame_width = max_frame_width_minus1 + 1;
+  info.max_frame_height = max_frame_height_minus1 + 1;
+  info.valid = true;
+
+  // Continue parsing fields needed by frame headers. Synthetic sequence-header-only
+  // streams may stop right after max_frame_height_minus_1, so record whether the
+  // extra context was present and require it only when a frame header is scanned.
+  if (!info.reduced_still_picture_header) {
+    info.frame_id_numbers_present_flag = reader.get_bits(1) != 0;
+    if (info.frame_id_numbers_present_flag) {
+      info.delta_frame_id_length_minus_2 = reader.get_bits(4);
+      info.additional_frame_id_length_minus_1 = reader.get_bits(3);
+    }
+  }
+
+  reader.skip_bits(3); // use_128x128_superblock, enable_filter_intra, enable_intra_edge_filter
+
+  if (!info.reduced_still_picture_header) {
+    reader.skip_bits(4); // interintra, masked, warped, dual_filter
+    info.enable_order_hint = reader.get_bits(1) != 0;
+    if (info.enable_order_hint) {
+      reader.skip_bits(2); // enable_jnt_comp, enable_ref_frame_mvs
+    }
+
+    if (reader.get_bits(1) == 0) {
+      info.seq_force_screen_content_tools = reader.get_bits(1);
+    }
+    else {
+      info.seq_force_screen_content_tools = 2; // SELECT_SCREEN_CONTENT_TOOLS
+    }
+
+    if (info.seq_force_screen_content_tools > 0) {
+      if (reader.get_bits(1) == 0) {
+        info.seq_force_integer_mv = reader.get_bits(1);
+      }
+      else {
+        info.seq_force_integer_mv = 2; // SELECT_INTEGER_MV
+      }
+    }
+    else {
+      info.seq_force_integer_mv = 2;
+    }
+
+    if (info.enable_order_hint) {
+      info.order_hint_bits = reader.get_bits(3) + 1;
+    }
+  }
+
+  info.enable_superres = reader.get_bits(1) != 0;
+
+  if (reader.get_bits_remaining() >= 0) {
+    info.has_frame_header_context = true;
+  }
+
+  *out_info = info;
   return true;
+}
+
+
+// Parse an AV1 uncompressed frame header (OBU_FRAME_HEADER, OBU_FRAME, or
+// OBU_REDUNDANT_FRAME_HEADER) far enough to recover its frame_size and
+// render_size dimensions.
+static bool parse_av1_frame_header_size(BitReader& reader,
+                                        const Av1SequenceHeaderInfo& seq,
+                                        int temporal_id, int spatial_id,
+                                        uint32_t* out_width, uint32_t* out_height,
+                                        bool* out_has_size)
+{
+  constexpr int KEY_FRAME = 0;
+  constexpr int INTRA_ONLY_FRAME = 2;
+  constexpr int SWITCH_FRAME = 3;
+  constexpr int SELECT_SCREEN_CONTENT_TOOLS = 2;
+  constexpr int SELECT_INTEGER_MV = 2;
+  constexpr int NUM_REF_FRAMES = 8;
+  constexpr int REFS_PER_FRAME = 7;
+
+  *out_has_size = false;
+
+  int frame_type = KEY_FRAME;
+  bool frame_is_intra = true;
+  bool show_frame = true;
+  bool error_resilient_mode = false;
+
+  if (!seq.reduced_still_picture_header) {
+    bool show_existing_frame = reader.get_bits(1) != 0;
+    if (show_existing_frame) {
+      return reader.get_bits_remaining() >= 0;
+    }
+
+    frame_type = reader.get_bits(2);
+    frame_is_intra = (frame_type == INTRA_ONLY_FRAME || frame_type == KEY_FRAME);
+    show_frame = reader.get_bits(1) != 0;
+    if (show_frame && seq.decoder_model_info_present && !seq.equal_picture_interval) {
+      reader.skip_bits(seq.frame_presentation_time_length_minus_1 + 1);
+    }
+    if (!show_frame) {
+      reader.skip_bits(1); // showable_frame
+    }
+    if (frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame)) {
+      error_resilient_mode = true;
+    }
+    else {
+      error_resilient_mode = reader.get_bits(1) != 0;
+    }
+  }
+
+  reader.skip_bits(1); // disable_cdf_update
+
+  int allow_screen_content_tools = seq.seq_force_screen_content_tools;
+  if (allow_screen_content_tools == SELECT_SCREEN_CONTENT_TOOLS) {
+    allow_screen_content_tools = reader.get_bits(1);
+  }
+  if (allow_screen_content_tools != 0 && seq.seq_force_integer_mv == SELECT_INTEGER_MV) {
+    reader.skip_bits(1); // force_integer_mv
+  }
+
+  if (seq.frame_id_numbers_present_flag) {
+    int id_len = seq.additional_frame_id_length_minus_1 + seq.delta_frame_id_length_minus_2 + 3;
+    reader.skip_bits(id_len); // current_frame_id
+  }
+
+  bool frame_size_override_flag = false;
+  if (frame_type == SWITCH_FRAME) {
+    frame_size_override_flag = true;
+  }
+  else if (!seq.reduced_still_picture_header) {
+    frame_size_override_flag = reader.get_bits(1) != 0;
+  }
+
+  if (seq.order_hint_bits > 0) {
+    reader.skip_bits(seq.order_hint_bits); // order_hint
+  }
+
+  if (!frame_is_intra && !error_resilient_mode) {
+    reader.skip_bits(3); // primary_ref_frame
+  }
+
+  if (seq.decoder_model_info_present) {
+    bool buffer_removal_time_present_flag = reader.get_bits(1) != 0;
+    if (buffer_removal_time_present_flag) {
+      for (int op = 0; op <= seq.operating_points_cnt_minus_1; op++) {
+        if (seq.decoder_model_present_for_this_op[op]) {
+          uint16_t op_idc = seq.operating_point_idc[op];
+          bool in_temporal = ((op_idc >> temporal_id) & 1) != 0;
+          bool in_spatial = ((op_idc >> (spatial_id + 8)) & 1) != 0;
+          if (op_idc == 0 || (in_temporal && in_spatial)) {
+            reader.skip_bits(seq.buffer_removal_time_length_minus_1 + 1);
+          }
+        }
+      }
+    }
+  }
+
+  uint32_t refresh_frame_flags = 0xff;
+  if (!(frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame))) {
+    refresh_frame_flags = reader.get_bits(8);
+  }
+
+  if ((!frame_is_intra || refresh_frame_flags != 0xff) &&
+      error_resilient_mode && seq.enable_order_hint) {
+    reader.skip_bits(NUM_REF_FRAMES * seq.order_hint_bits);
+  }
+
+  auto parse_frame_and_render_size = [&]() -> bool {
+    uint32_t frame_width = seq.max_frame_width;
+    uint32_t frame_height = seq.max_frame_height;
+    if (frame_size_override_flag) {
+      frame_width = reader.get_bits(seq.frame_width_bits_minus_1 + 1) + 1;
+      frame_height = reader.get_bits(seq.frame_height_bits_minus_1 + 1) + 1;
+    }
+
+    // superres_params(): UpscaledWidth equals frame_width before downscaling,
+    // which is the larger buffer dimension.
+    if (seq.enable_superres) {
+      bool use_superres = reader.get_bits(1) != 0;
+      if (use_superres) {
+        reader.skip_bits(3); // coded_denom
+      }
+    }
+
+    uint32_t render_width = frame_width;
+    uint32_t render_height = frame_height;
+    bool render_and_frame_size_different = reader.get_bits(1) != 0;
+    if (render_and_frame_size_different) {
+      render_width = reader.get_bits(16) + 1;
+      render_height = reader.get_bits(16) + 1;
+    }
+
+    if (reader.get_bits_remaining() < 0) {
+      return false;
+    }
+
+    *out_width = std::max(frame_width, render_width);
+    *out_height = std::max(frame_height, render_height);
+    *out_has_size = true;
+    return true;
+  };
+
+  if (frame_is_intra) {
+    return parse_frame_and_render_size();
+  }
+
+  bool frame_refs_short_signaling = false;
+  if (seq.enable_order_hint) {
+    frame_refs_short_signaling = reader.get_bits(1) != 0;
+    if (frame_refs_short_signaling) {
+      reader.skip_bits(6); // last_frame_idx (3) + gold_frame_idx (3)
+    }
+  }
+
+  for (int i = 0; i < REFS_PER_FRAME; i++) {
+    if (!frame_refs_short_signaling) {
+      reader.skip_bits(3); // ref_frame_idx[i]
+    }
+    if (seq.frame_id_numbers_present_flag) {
+      reader.skip_bits(seq.delta_frame_id_length_minus_2 + 2);
+    }
+  }
+
+  if (frame_size_override_flag && !error_resilient_mode) {
+    bool found_ref = false;
+    for (int i = 0; i < REFS_PER_FRAME; i++) {
+      if (reader.get_bits(1) != 0) {
+        found_ref = true;
+        break;
+      }
+    }
+    if (!found_ref) {
+      return parse_frame_and_render_size();
+    }
+
+    if (seq.enable_superres && reader.get_bits(1) != 0) {
+      reader.skip_bits(3); // coded_denom
+    }
+    return reader.get_bits_remaining() >= 0;
+  }
+
+  return parse_frame_and_render_size();
 }
 
 
@@ -786,11 +1017,12 @@ Error normalize_av1_sample_data(std::vector<uint8_t>& data, size_t sample_offset
 
 Result<bool> find_max_av1_frame_size_in_stream(const uint8_t* data, size_t dataSize,
                                                uint32_t* out_max_width, uint32_t* out_max_height,
-                                               uint32_t* out_frame_count)
+                                               uint32_t* out_frame_count,
+                                               Av1SequenceHeaderInfo* inout_seq_header)
 {
-  // Walk every OBU and keep the largest frame size found in any sequence header,
-  // because that is the buffer a decoder will allocate, independent of the
-  // (possibly much smaller) 'ispe' dimensions.
+  // Walk every OBU and keep the largest frame size found in any sequence header
+  // or frame header, because that is the buffer a decoder will allocate,
+  // independent of the (possibly much smaller) 'ispe' dimensions.
 
   if (dataSize == 0) {
     if (out_frame_count) { *out_frame_count = 0; }
@@ -808,6 +1040,8 @@ Result<bool> find_max_av1_frame_size_in_stream(const uint8_t* data, size_t dataS
   uint32_t max_width = 0;
   uint32_t max_height = 0;
   uint32_t frame_count = 0;
+  Av1SequenceHeaderInfo local_seq_header;
+  Av1SequenceHeaderInfo& active_seq_header = inout_seq_header ? *inout_seq_header : local_seq_header;
 
   while (reader.get_bits_remaining() >= 8) {
     obu_header_info header = read_obu_header_type(reader);
@@ -837,22 +1071,16 @@ Result<bool> find_max_av1_frame_size_in_stream(const uint8_t* data, size_t dataS
 
     size_t payload_len = (size_t) header.size;
 
-    // FRAME contains its own header; FRAME_HEADER starts a frame whose tiles
-    // follow in separate OBUs. Redundant headers are conservatively counted as
-    // well: malformed streams may be interpreted differently by plugins.
-    if (header.type == 3 || header.type == 6 || header.type == 7) {
-      ++frame_count;
-    }
-
     if (header.type == HEIF_OBU_SEQUENCE_HEADER) {
       BitReader seq_reader(data + payload_start, (int) payload_len);
-      uint32_t w = 0, h = 0;
-      if (!parse_av1_seq_header_max_frame_size(seq_reader, &w, &h)) {
+      Av1SequenceHeaderInfo seq_info;
+      if (!parse_av1_seq_header_info(seq_reader, &seq_info)) {
         return Error{heif_error_Invalid_input,
                      heif_suberror_Unspecified,
                      "AV1 stream was rejected because a sequence header cannot be scanned completely."};
       }
 
+      active_seq_header = seq_info;
       found = true;
       // Track the largest width and height independently. A conforming file
       // has a single sequence header (the AVIF spec even requires identical
@@ -860,8 +1088,38 @@ Result<bool> find_max_av1_frame_size_in_stream(const uint8_t* data, size_t dataS
       // For a non-conforming file with differing headers it over-approximates
       // rather than under-approximates the buffer any frame could demand,
       // which is the safe direction for a security gate.
-      max_width = std::max(max_width, w);
-      max_height = std::max(max_height, h);
+      max_width = std::max(max_width, seq_info.max_frame_width);
+      max_height = std::max(max_height, seq_info.max_frame_height);
+    }
+    else if (header.type == 3 || header.type == 6 || header.type == 7) {
+      // FRAME contains its own header; FRAME_HEADER starts a frame whose tiles
+      // follow in separate OBUs. Redundant headers are conservatively counted as
+      // well: malformed streams may be interpreted differently by plugins.
+      ++frame_count;
+
+      if (active_seq_header.valid) {
+        if (!active_seq_header.has_frame_header_context) {
+          return Error{heif_error_Invalid_input,
+                       heif_suberror_Unspecified,
+                       "AV1 stream was rejected because a sequence header cannot be scanned completely."};
+        }
+
+        BitReader frame_reader(data + payload_start, (int) payload_len);
+        uint32_t fw = 0, fh = 0;
+        bool has_size = false;
+        if (!parse_av1_frame_header_size(frame_reader, active_seq_header,
+                                         header.temporal_id, header.spatial_id,
+                                         &fw, &fh, &has_size)) {
+          return Error{heif_error_Invalid_input,
+                       heif_suberror_Unspecified,
+                       "AV1 stream was rejected because a frame header cannot be scanned completely."};
+        }
+        if (has_size) {
+          found = true;
+          max_width = std::max(max_width, fw);
+          max_height = std::max(max_height, fh);
+        }
+      }
     }
 
     reader.skip_bytes((uint32_t) payload_len);
